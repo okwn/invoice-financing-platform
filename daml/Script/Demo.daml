@@ -1,0 +1,240 @@
+-- | Demo script demonstrating the invoice financing workflow.
+--
+-- BUSINESS FLOW (Happy Path):
+--   1. Supplier creates an invoice and issues it to the Debtor
+--   2. Supplier seeks financing from a Financier
+--   3. Financier makes an offer to finance the invoice early
+--   4. Supplier accepts the offer, creating a FinancingAgreement
+--   5. Debtor pays the invoice to the Supplier
+--   6. Supplier repays the Financier the agreed amount
+--   7. Financier confirms receipt and closes the FinancingAgreement
+--
+-- This script demonstrates a complete financing lifecycle with
+-- realistic values and clear business-step documentation.
+module Script.Demo where
+
+import Daml.Script
+import Daml qualified
+import Main
+
+-- =============================================================================
+-- HAPPY PATH DEMONSTRATION
+-- =============================================================================
+
+runDemo : Script ()
+runDemo = do
+  now <- getTime
+  today <- Daml.Date.fromTime now
+
+  -- ============================================================================
+  -- STEP 1: Allocate Business Parties
+  -- ============================================================================
+  --
+  -- Three parties participate in this workflow:
+  --   - Supplier: Sells goods/services, issues invoices, seeks financing
+  --   - Financier: Pays invoices early for a fee, earns interest
+  --   - Debtor: Pays the invoice amount to settle the obligation
+
+  supplier <- allocateParty "Supplier"
+  financier <- allocateParty "Financier"
+  debtor <- allocateParty "Debtor"
+
+  debug "=== INVOICE FINANCING DEMO ==="
+  debug ("Parties allocated: Supplier, Financier, Debtor")
+
+  -- ============================================================================
+  -- STEP 2: Supplier Creates an Invoice (in Draft status)
+  -- ============================================================================
+  --
+  -- The Supplier creates an invoice to bill the Debtor for goods/services.
+  -- Initially it is in Draft status - a working state before formal issuance.
+
+  let invoiceId = InvoiceId "INV-2024-001"
+  let externalRef = "INV-ACME-2024-001"  -- Business reference number
+  let faceValue = Amount 100000  -- $1,000.00 (stored as cents)
+  let currency = CurrencyCode "USD"
+  let issueDate = today
+  let dueDate = Daml.Date.addDays today 30  -- Payment due in 30 days
+
+  invoiceCid <- submit supplier do
+    createCmd Invoice with
+      invoiceId
+      externalReference = externalRef
+      supplier
+      debtor
+      faceValue
+      currency
+      issueDate
+      dueDate
+      description = "Office supplies order #12345"
+      status = Draft
+      createdAt = now
+      offerIds = []
+
+  debug ("Invoice created: " <> show invoiceId <> " for $" <> show (unAmount faceValue / 100) <> " USD")
+
+  -- ============================================================================
+  -- STEP 3: Supplier Issues the Invoice (moves to OpenForFinancing)
+  -- ============================================================================
+  --
+  -- The Supplier formally issues the invoice to the Debtor, making it visible
+  -- to them and marking it as ready to accept financing offers.
+
+  submit supplier do
+    exerciseCmd invoiceCid Invoice_Issue
+
+  debug ("Invoice issued and open for financing")
+
+  -- ============================================================================
+  -- STEP 4: Financier Makes a Financing Offer
+  -- ============================================================================
+  --
+  -- The Financier offers to pay the Supplier immediately at a discount.
+  -- Key terms:
+  --   - Advance: $950 (95% of face value)
+  --   - Fee: $50 (5% discount retained by Financier)
+  --   - Repayment: $1,000 (face value, paid at maturity)
+
+  let offerId = OfferId "OFFER-001"
+  let advanceAmount = Amount 95000    -- $950 (Financier pays Supplier now)
+  let repaymentAmount = Amount 100000 -- $1,000 (Supplier pays back at maturity)
+  let feeAmount = Amount 5000         -- $50 (Financier's earnings)
+  let interestRate = Bps 500          -- 5% annual rate (basis points)
+  let offeredOn = today
+  let expiresOn = Daml.Time.addRelTime now (Daml.Time.days 7)  -- Offer valid 7 days
+
+  offerCid <- submit financier do
+    createCmd FinancingOffer with
+      offerId
+      linkedInvoiceId = invoiceId
+      financier
+      supplier
+      debtor
+      advanceAmount
+      repaymentAmount
+      feeAmount
+      interestRate
+      currency
+      offeredOn
+      expiresOn
+      status = Pending
+
+  debug ("Financing offer made: "
+    <> "Advance=$" <> show (unAmount advanceAmount / 100)
+    <> ", Repayment=$" <> show (unAmount repaymentAmount / 100)
+    <> ", Fee=$" <> show (unAmount feeAmount / 100))
+
+  -- ============================================================================
+  -- STEP 5: Supplier Accepts the Offer
+  -- ============================================================================
+  --
+  -- The Supplier accepts the financing offer. This creates a FinancingAgreement
+  -- that binds both parties. The Supplier receives the advance immediately
+  -- (in real world, via bank transfer) and owes repayment at maturity.
+
+  let agreementId = AgreementId "AGREEMENT-001"
+  let maturityDate = Daml.Time.addRelTime now (Daml.Time.days 30)  -- Due in 30 days
+
+  agreementCid <- submit supplier do
+    exerciseCmd offerCid FinancingOffer_Accept with
+      agreementId
+      maturityDate
+      activationDate = now
+      invoiceCid
+
+  debug ("Offer accepted, FinancingAgreement created and Active")
+
+  -- ============================================================================
+  -- STEP 6: Supplier Marks Invoice as Financed
+  -- ============================================================================
+  --
+  -- The Supplier updates the invoice status for business record-keeping.
+  -- (The FinancingAgreement's existence is the technical proof of financing)
+
+  submit supplier do
+    exerciseCmd invoiceCid Invoice_MarkFinanced
+
+  debug ("Invoice marked as Financed")
+
+  -- ============================================================================
+  -- STEP 7: Debtor Pays the Invoice (off-ledger in real world)
+  -- ============================================================================
+  --
+  -- In the real world, the Debtor transfers the face value ($1,000) to the
+  -- Supplier via bank transfer. This happens outside the Daml ledger.
+  --
+  -- For this demo, we model the Financier receiving the repayment from
+  -- the Supplier, who has presumably already received payment from the Debtor.
+
+  -- ============================================================================
+  -- STEP 8: Financier Marks Agreement as Repaid
+  -- ============================================================================
+  --
+  -- The Financier confirms receipt of the repayment amount ($1,000).
+  -- This:
+  --   - Creates a RepaymentRecord as evidence of payment
+  --   - Confirms the repayment immediately
+  --   - Archives the FinancingAgreement (terminal state: Repaid)
+
+  let repaymentId = RepaymentId "REPAY-001"
+  let paymentDate = Daml.Date.addDays today 25  -- Paid 5 days early
+  let paymentReference = "BANK-XFER-2024-001"
+
+  repaymentCid <- submit financier do
+    exerciseCmd agreementCid FinancingAgreement_MarkRepaid with
+      repaymentId
+      payer = debtor
+      amountPaid = repaymentAmount
+      paymentDate
+      paymentReference
+
+  debug ("Repayment recorded and confirmed")
+  debug ("FinancingAgreement settled and archived")
+
+  -- ============================================================================
+  -- STEP 9: Supplier Marks Invoice as Repaid
+  -- ============================================================================
+  --
+  -- The Supplier updates their invoice records to show it's been paid.
+
+  submit supplier do
+    exerciseCmd invoiceCid Invoice_MarkRepaid
+
+  debug ("Invoice marked as Repaid")
+  debug "=== DEMO COMPLETE: Full financing lifecycle successful ==="
+  pure ()
+
+-- =============================================================================
+-- CONTRACT EXISTENCE AT EACH STEP
+-- =============================================================================
+--
+-- Step 1 (After party allocation):     No contracts
+-- Step 2 (After invoice creation):    Invoice (Draft)
+-- Step 3 (After issue):               Invoice (OpenForFinancing)
+-- Step 4 (After offer):               Invoice (OpenForFinancing), FinancingOffer (Pending)
+-- Step 5 (After acceptance):          Invoice (OpenForFinancing), FinancingAgreement (Active)
+--                                        FinancingOffer (Archived - consumed)
+-- Step 6 (After mark financed):       Invoice (Financed), FinancingAgreement (Active)
+-- Step 8 (After MarkRepaid):          Invoice (Financed), RepaymentRecord (Completed)
+--                                        FinancingAgreement (Archived - consumed)
+-- Step 9 (After mark repaid):        Invoice (Repaid), RepaymentRecord (Completed)
+--
+-- =============================================================================
+-- ASSUMPTIONS AND SIMPLIFICATIONS
+-- =============================================================================
+--
+-- 1. Off-ledger payments: The actual money transfers (Debtor->Supplier,
+--    Financier->Supplier, Supplier->Financier) happen outside the ledger.
+--    Daml models the contractual obligations, not the actual payments.
+--
+-- 2. Single payment: Only full repayment is modeled. Partial payments
+--    would require additional tracking in a production system.
+--
+-- 3. Single Financier: Only one financier participates. Multi-financier
+--    auction scenarios are out of scope for this MVP.
+--
+-- 4. No time automation: Offer expiry and maturity date enforcement
+--    require external triggers (could use Canton time services).
+--
+-- 5. No dispute handling: If the Debtor disputes the invoice, the
+--    workflow does not handle resolution.

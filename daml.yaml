@@ -1,0 +1,5 @@
+sdk-version: 2.9.0
+name: invoice-financing-platform
+source: daml
+init-script: Script:Setup
+start-navigator: false

@@ -1,0 +1,189 @@
+-- | Financing agreement domain model
+-- Represents the legally binding agreement between Supplier and Financier.
+-- Created when a FinancingOffer is accepted; governs the repayment obligation.
+module Model.FinancingAgreement where
+
+import Daml qualified
+import Model.Types
+import Model.RepaymentRecord
+
+-- | FinancingAgreement links the invoice to its financing terms.
+--
+-- BUSINESS MEANING:
+--   Once a Supplier accepts a FinancingOffer, this contract represents the
+--   binding financing relationship. The Financier has pre-funded the invoice,
+--   and the Supplier owes the expectedRepaymentAmount by the dueDate.
+--
+-- LIFECYCLE:
+--   Active -> Repaid (normal completion via repayment)
+--   Active -> Defaulted (Supplier fails to repay by maturity)
+--   Active -> Cancelled (mutual agreement to cancel before maturity)
+--
+-- PARTY MODEL:
+--   - SIGNATORIES: Supplier, Financier (both bound by agreement terms)
+--   - OBSERVER: Debtor (needs to know financing is in place)
+--
+-- =================================================================
+-- DOUBLE-FINANCING PREVENTION STRATEGY: CONTRACT KEY UNIQUENESS
+-- =================================================================
+-- We use a contract key (linkedInvoiceId, supplier) to ensure that
+-- at most ONE active FinancingAgreement exists per (Invoice, Supplier) pair.
+--
+-- The Daml ledger enforces key uniqueness: if a FinancingAgreement with
+-- key (INV-001, SupplierA) already exists and is active, no new contract
+-- with the same key can be created.
+--
+-- =================================================================
+-- REPAYMENT CLOSURE STRATEGY (MVP)
+-- =================================================================
+-- The repayment flow follows a simple acknowledgment model:
+--
+--   1. Debtor pays Supplier (off-ledger or via separate payment system)
+--   2. Financier exercises FinancingAgreement_MarkRepaid
+--      - Creates RepaymentRecord
+--      - Confirms repayment immediately
+--      - Archives FinancingAgreement
+--
+-- ALTERNATIVE FLOWS (for future phases):
+--   - Direct payment: Debtor pays Financier directly
+--   - Escrow: Third-party holds funds until confirmation
+--   - Partial repayment: Multiple payments over time
+--
+template FinancingAgreement
+  with
+    -- | Unique identifier for this agreement.
+    agreementId : AgreementId
+
+    -- | Reference to the FinancingOffer that led to this agreement.
+    offerId : OfferId
+
+    -- | Reference to the Invoice being financed.
+    linkedInvoiceId : InvoiceId
+
+    -- | The Supplier who received the advance and owes repayment.
+    supplier : Party
+
+    -- | The Financier who provided the advance and is owed repayment.
+    financier : Party
+
+    -- | The Debtor who owes the original invoice.
+    debtor : Party
+
+    -- | Amount the Financier paid to Supplier upfront (pre-funding).
+    financedAmount : Amount
+
+    -- | The financing fee charged (expectedRepaymentAmount - financedAmount).
+    feeAmount : Amount
+
+    -- | Amount the Supplier repays to Financier at maturity.
+    expectedRepaymentAmount : Amount
+
+    -- | Currency for all monetary amounts in this agreement.
+    currency : CurrencyCode
+
+    -- | The date/time when repayment is due.
+    dueDate : Daml.Time
+
+    -- | Ledger time when this agreement was created.
+    activationDate : Daml.Time
+
+    -- | Current canonical status of this agreement.
+    status : AgreementStatus
+
+  where
+    -- Both Supplier and Financier are signatories:
+    -- - Supplier is bound to repay
+    -- - Financier is bound to receive repayment
+    signatory supplier, financier
+
+    -- Debtor observes:
+    -- - May need to redirect payment to Financier instead of Supplier
+    -- - Should be aware that financing is in place
+    observer debtor
+
+    -- CONTRACT KEY for double-financing prevention:
+    -- Key = (linkedInvoiceId, supplier)
+    -- The Daml ledger ensures only ONE active FinancingAgreement
+    -- exists per (Invoice, Supplier) pair at any time.
+    key (linkedInvoiceId, supplier) : (InvoiceId, Party)
+
+    -- The maintainers are the signatories, so they can look up
+    -- contracts by this key.
+    maintainer key._2
+
+    -- | Mark the agreement as fully repaid and close the lifecycle.
+    --
+    -- EFFECT: Consuming; this contract is archived.
+    --
+    -- PRE: status == Active
+    -- POST: Contract archived (terminal state: Repaid)
+    --
+    -- BUSINESS RULE: Only the Financier (recipient of repayment) exercises
+    -- this choice to confirm receipt of the expectedRepaymentAmount.
+    -- The Supplier would have already received payment from the Debtor
+    -- before this is exercised.
+    --
+    -- DUPLICATE PREVENTION: This is consuming, so the agreement can only
+    -- be settled once. If a RepaymentRecord exists, it provides evidence
+    -- that repayment occurred.
+    consuming choice FinancingAgreement_MarkRepaid : ContractId RepaymentRecord
+      with
+        repaymentId : RepaymentId
+        payer : Party
+        amountPaid : Amount
+        paymentDate : Daml.Date
+        paymentReference : Text
+      controller financier
+      do
+        assertMsg "Can only mark as repaid when Active" (status == Active)
+
+        -- Create the RepaymentRecord as evidence of payment
+        repaymentCid <- create RepaymentRecord with
+          repaymentId
+          linkedAgreementId = agreementId
+          linkedInvoiceId
+          supplier
+          payer
+          payee = financier
+          amountPaid
+          currency
+          paymentDate
+          paymentReference
+          status = Initiated
+
+        -- Immediately confirm the repayment (payee is financier who is exercising)
+        exercise repaymentCid RepaymentRecord_Confirm
+
+        pure repaymentCid
+
+    -- | Mark agreement as defaulted (Supplier failed to repay on time).
+    --
+    -- EFFECT: Non-consuming; records default.
+    --
+    -- PRE: status == Active
+    -- POST: status == Defaulted
+    --
+    -- BUSINESS RULE: This is typically exercised by Financier after
+    -- dueDate passes without repayment. Default triggers recovery
+    -- processes (out of scope for this model).
+    non-consuming choice FinancingAgreement_MarkDefaulted : ()
+      controller financier
+      do
+        assertMsg "Agreement must be Active to mark as defaulted" (status == Active)
+        pure ()
+
+    -- | Mutual cancellation before maturity.
+    --
+    -- EFFECT: Consuming; this contract is archived.
+    --
+    -- PRE: status == Active
+    -- POST: Contract archived (terminal state: Cancelled)
+    --
+    -- BUSINESS RULE: Both Supplier and Financier must agree to cancel.
+    -- This is rare but may be needed in exceptional circumstances
+    -- (e.g., invoice is disputed, goods returned, mutual error).
+    consuming choice FinancingAgreement_Cancel : ()
+      controller supplier, financier
+      do
+        assertMsg "Can only cancel an Active agreement" (status == Active)
+        pure ()

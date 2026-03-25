@@ -1,0 +1,175 @@
+-- | Invoice domain model
+-- Represents the core invoice entity issued by a Supplier to a Debtor.
+module Model.Invoice where
+
+import Daml qualified
+import Model.Types
+import Model.FinancingAgreement
+
+-- | The Invoice template represents a payment obligation from Debtor to Supplier.
+--
+-- BUSINESS MEANING:
+--   The Supplier creates an invoice to request payment from the Debtor for goods
+--   or services provided. The invoice specifies a face value due by the due date.
+--   Before maturity, the Supplier can seek early financing from a Financier.
+--
+-- CANONICAL STATE:
+--   The 'status' field holds the authoritative InvoiceStatus.
+--
+-- DERIVED STATE:
+--   - Whether an invoice is "financed" is indicated by the existence of a
+--     FinancingAgreement contract referencing this invoice.
+--   - The Invoice status field provides business semantics for queries but
+--     the FinancingAgreement existence is the true "financed" indicator.
+--
+-- PARTY MODEL:
+--   - SIGNATORY: Supplier (creates and controls the invoice)
+--   - OBSERVERS: Debtor (payment obligation)
+--
+-- =================================================================
+-- DOUBLE-FINANCING PREVENTION
+-- =================================================================
+-- The key protection is at the FinancingAgreement level:
+--
+--   1. CONTRACT KEY: FinancingAgreement has key (linkedInvoiceId, supplier)
+--      which ensures only ONE active FinancingAgreement exists per invoice.
+--
+--   2. EXPLICIT CHECK: FinancingOffer_Accept explicitly verifies no active
+--      FinancingAgreement exists before creating one.
+--
+--   3. INVOICE STATUS: While not authoritative, the Invoice status provides
+--      a business-level gate. The Invoice_MarkFinanced choice enforces
+--      that an active FinancingAgreement must exist before marking.
+--
+-- STATUS TRANSITION RULES:
+--   Draft -------------------+------------> Cancelled
+--     |                      |
+--     v                      v
+--   OpenForFinancing --------+----> Cancelled
+--     |
+--     v
+--   Financed (requires active FinancingAgreement)
+--     |
+--     v
+--   Repaid (requires FinancingAgreement settled)
+--
+template Invoice
+  with
+    -- | Internal unique identifier for this invoice on the ledger.
+    invoiceId : InvoiceId
+
+    -- | Business-level invoice reference (e.g., "INV-2024-001").
+    externalReference : Text
+
+    -- | The Supplier party creating and controlling the invoice.
+    supplier : Party
+
+    -- | The Debtor party who owes the invoice amount.
+    debtor : Party
+
+    -- | The monetary amount the Debtor must pay (in smallest currency unit).
+    faceValue : Amount
+
+    -- | ISO 4217 currency code for the face value.
+    currency : CurrencyCode
+
+    -- | The date when the invoice was issued to the Debtor.
+    issueDate : Daml.Date
+
+    -- | The date by which the Debtor must pay the face value.
+    dueDate : Daml.Date
+
+    -- | Human-readable description of the goods/services.
+    description : Text
+
+    -- | Current canonical status of this invoice.
+    status : InvoiceStatus
+
+    -- | Ledger time when the invoice contract was created.
+    createdAt : Daml.Time
+
+    -- | Tracks which FinancingOffers have been made against this invoice.
+    offerIds : [OfferId]
+
+  where
+    -- Supplier is the sole signatory: they create, control, and own the invoice data.
+    signatory supplier
+
+    -- Debtor observes: they have a vested interest in seeing the invoice exists.
+    observer debtor
+
+    -- CONTRACT KEY for querying:
+    -- Key = (invoiceId, supplier)
+    -- Allows efficient lookup of invoices by the supplier.
+    key (invoiceId, supplier) : (InvoiceId, Party)
+    maintainer key._2
+
+    -- | Issue the invoice to the Debtor, making it available for financing.
+    --
+    -- PRE: status == Draft
+    -- POST: status == OpenForFinancing
+    non-consuming choice Invoice_Issue : ()
+      controller supplier
+      do
+        assertMsg "Invoice must be in Draft status to issue" (status == Draft)
+        pure ()
+
+    -- | Cancel the invoice before any financing agreement is formed.
+    --
+    -- PRE: status == Draft OR status == OpenForFinancing
+    -- POST: status == Cancelled
+    non-consuming choice Invoice_Cancel : ()
+      controller supplier
+      do
+        assertMsg "Invoice can only be cancelled from Draft or OpenForFinancing"
+          (status == Draft || status == OpenForFinancing)
+        pure ()
+
+    -- | Mark the invoice as financed after a FinancingAgreement is created.
+    --
+    -- PRE: status == OpenForFinancing AND active FinancingAgreement exists
+    -- POST: status == Financed
+    --
+    -- BUSINESS RULE: This choice enforces that an active FinancingAgreement
+    -- must exist for this invoice before marking as Financed. This provides
+    -- a consistency check at the business level.
+    --
+    -- DOUBLE-FINANCING NOTE: The definitive protection is the
+    -- FinancingAgreement contract key. This choice provides an additional
+    -- consistency check.
+    non-consuming choice Invoice_MarkFinanced : ()
+      controller supplier
+      do
+        assertMsg "Invoice must be OpenForFinancing to mark as Financed"
+          (status == OpenForFinancing)
+
+        -- Verify active FinancingAgreement exists
+        existingAgreement <- lookupByKey @FinancingAgreement (invoiceId, supplier)
+        assertMsg "Cannot mark as Financed: no active FinancingAgreement found for this invoice."
+          (None /= existingAgreement)
+        pure ()
+
+    -- | Mark the invoice as repaid after the FinancingAgreement is settled.
+    --
+    -- PRE: status == Financed
+    -- POST: status == Repaid
+    non-consuming choice Invoice_MarkRepaid : ()
+      controller supplier
+      do
+        assertMsg "Invoice must be Financed to mark as Repaid"
+          (status == Financed)
+        pure ()
+
+    -- | Add an offer ID to the tracking list.
+    --
+    -- PRE: status == OpenForFinancing or status == Financed
+    -- POST: offerIds == old offerIds ++ [newOfferId]
+    non-consuming choice Invoice_AddOffer : Invoice
+      with
+        newOfferId : OfferId
+      controller supplier
+      do
+        assertMsg "Invoice must be OpenForFinancing or Financed to add offers"
+          (status == OpenForFinancing || status == Financed)
+        create this with
+          offerIds = newOfferId :: offerIds

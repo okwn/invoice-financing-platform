@@ -1,0 +1,12 @@
+-- | Main module for invoice financing platform
+-- Exports all domain templates and types for convenient imports
+module Main where
+
+import Model.Types
+import Model.Invoice
+import Model.FinancingOffer
+import Model.FinancingAgreement
+import Model.RepaymentRecord
+
+-- | Re-exports for convenient access
+-- All templates and types can be imported from Main

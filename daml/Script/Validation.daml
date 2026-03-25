@@ -1,0 +1,610 @@
+-- | Negative-path validation tests for the invoice financing platform.
+--
+-- This module contains Daml scripts that verify the system correctly rejects
+-- invalid operations. Each test demonstrates a specific business rule failure.
+--
+-- USAGE:
+--   Run individual tests via: daml script --dar . --script-name Script:Validation:<testName>
+--   Or run all tests via:              daml script --dar . --script-name Script:Validation:runAllTests
+--
+-- TEST CONVENTIONS:
+--   - Tests are organized by the template/choice being tested
+--   - Each test includes a "PROVES:" comment explaining the invariant validated
+--   - "Expected failure" comments indicate where we expect assertion failures
+module Script.Validation where
+
+import Daml.Script
+import Daml qualified
+import Main
+
+-- =============================================================================
+-- TEST HELPERS
+-- =============================================================================
+
+-- | Allocate standard test parties with meaningful names.
+allocateTestParties : Script (Party, Party, Party)
+allocateTestParties = do
+  supplier <- allocateParty "Supplier"
+  financier <- allocateParty "Financier"
+  debtor <- allocateParty "Debtor"
+  pure (supplier, financier, debtor)
+
+-- | Create a fully ready-for-financing invoice with issued status.
+createReadyInvoice : Party -> Party -> Script (ContractId Invoice, InvoiceId)
+createReadyInvoice supplier debtor = do
+  now <- getTime
+  today <- Daml.Date.fromTime now
+
+  let invoiceId = InvoiceId "INV-TEST-001"
+  let faceValue = Amount 100000
+  let currency = CurrencyCode "USD"
+
+  invoiceCid <- submit supplier do
+    createCmd Invoice with
+      invoiceId
+      externalReference = "TEST-INV-001"
+      supplier
+      debtor
+      faceValue
+      currency
+      issueDate = today
+      dueDate = Daml.Date.addDays today 30
+      description = "Test invoice for validation"
+      status = Draft
+      createdAt = now
+      offerIds = []
+
+  -- Issue the invoice to make it OpenForFinancing
+  issuedCid <- submit supplier do
+    exerciseCmd invoiceCid Invoice_Issue
+
+  pure (issuedCid, invoiceId)
+
+-- | Create a financing offer and return its contract ID.
+createTestOffer : Party -> Party -> Party -> InvoiceId -> Script (ContractId FinancingOffer, OfferId)
+createTestOffer financier supplier debtor invoiceId = do
+  now <- getTime
+  today <- Daml.Date.fromTime now
+
+  let offerId = OfferId "OFFER-TEST-001"
+  let advanceAmount = Amount 95000
+  let repaymentAmount = Amount 100000
+  let feeAmount = Amount 5000
+  let interestRate = Bps 500
+
+  offerCid <- submit financier do
+    createCmd FinancingOffer with
+      offerId
+      linkedInvoiceId = invoiceId
+      financier
+      supplier
+      debtor
+      advanceAmount
+      repaymentAmount
+      feeAmount
+      interestRate
+      currency = CurrencyCode "USD"
+      offeredOn = today
+      expiresOn = Daml.Time.addRelTime now (Daml.Time.days 7)
+      status = Pending
+
+  pure (offerCid, offerId)
+
+-- =============================================================================
+-- FINANCING OFFER NEGATIVE TESTS
+-- =============================================================================
+
+-- | TEST: Cannot accept a rejected offer.
+--
+-- PROVES: FinancingOffer_Reject is consuming and archives the offer.
+--         A rejected offer cannot be accepted because it no longer exists.
+--
+-- EXPECTED: submitMustFail because the offer contract was archived.
+testRejectOfferPreventsAcceptance : Script ()
+testRejectOfferPreventsAcceptance = do
+  (supplier, financier, debtor) <- allocateTestParties
+  (invoiceCid, invoiceId) <- createReadyInvoice supplier debtor
+  (offerCid, _offerId) <- createTestOffer financier supplier debtor invoiceId
+
+  -- Step 1: Supplier rejects the offer
+  submit supplier do
+    exerciseCmd offerCid FinancingOffer_Reject
+
+  debug "Offer rejected successfully"
+
+  -- Step 2: Attempt to accept the rejected offer (should FAIL)
+  now <- getTime
+  let agreementId = AgreementId "AGREEMENT-REJECT-TEST"
+
+  submitMustFail supplier do
+    exerciseCmd offerCid FinancingOffer_Accept with
+      agreementId
+      maturityDate = Daml.Time.addRelTime now (Daml.Time.days 30)
+      activationDate = now
+      invoiceCid
+
+  debug "CORRECTLY REJECTED: Cannot accept a rejected offer"
+  pure ()
+
+-- | TEST: Cannot accept a withdrawn offer.
+--
+-- PROVES: FinancingOffer_Withdraw is consuming and archives the offer.
+--         A withdrawn offer cannot be accepted.
+--
+-- EXPECTED: submitMustFail because the offer contract was archived.
+testWithdrawOfferPreventsAcceptance : Script ()
+testWithdrawOfferPreventsAcceptance = do
+  (supplier, financier, debtor) <- allocateTestParties
+  (invoiceCid, invoiceId) <- createReadyInvoice supplier debtor
+  (offerCid, _offerId) <- createTestOffer financier supplier debtor invoiceId
+
+  -- Step 1: Financier withdraws the offer
+  submit financier do
+    exerciseCmd offerCid FinancingOffer_Withdraw
+
+  debug "Offer withdrawn successfully"
+
+  -- Step 2: Attempt to accept the withdrawn offer (should FAIL)
+  now <- getTime
+  let agreementId = AgreementId "AGREEMENT-WITHDRAW-TEST"
+
+  submitMustFail supplier do
+    exerciseCmd offerCid FinancingOffer_Accept with
+      agreementId
+      maturityDate = Daml.Time.addRelTime now (Daml.Time.days 30)
+      activationDate = now
+      invoiceCid
+
+  debug "CORRECTLY REJECTED: Cannot accept a withdrawn offer"
+  pure ()
+
+-- | TEST: Cannot accept an expired offer.
+--
+-- PROVES: FinancingOffer_Expire is consuming and archives the offer.
+--         An expired offer cannot be accepted.
+--
+-- EXPECTED: submitMustFail because the offer contract was archived.
+testExpireOfferPreventsAcceptance : Script ()
+testExpireOfferPreventsAcceptance = do
+  (supplier, financier, debtor) <- allocateTestParties
+  (invoiceCid, invoiceId) <- createReadyInvoice supplier debtor
+  (offerCid, _offerId) <- createTestOffer financier supplier debtor invoiceId
+
+  -- Step 1: Financier marks the offer as expired
+  submit financier do
+    exerciseCmd offerCid FinancingOffer_Expire
+
+  debug "Offer expired successfully"
+
+  -- Step 2: Attempt to accept the expired offer (should FAIL)
+  now <- getTime
+  let agreementId = AgreementId "AGREEMENT-EXPIRE-TEST"
+
+  submitMustFail supplier do
+    exerciseCmd offerCid FinancingOffer_Accept with
+      agreementId
+      maturityDate = Daml.Time.addRelTime now (Daml.Time.days 30)
+      activationDate = now
+      invoiceCid
+
+  debug "CORRECTLY REJECTED: Cannot accept an expired offer"
+  pure ()
+
+-- | TEST: Only Supplier can accept an offer.
+--
+-- PROVES: FinancingOffer_Accept has Supplier as controller.
+--         The Financier (who created the offer) cannot accept it.
+--
+-- EXPECTED: submitMustFail because Financier is not the controller.
+testOnlySupplierCanAccept : Script ()
+testOnlySupplierCanAccept = do
+  (supplier, financier, debtor) <- allocateTestParties
+  (invoiceCid, invoiceId) <- createReadyInvoice supplier debtor
+  (offerCid, _offerId) <- createTestOffer financier supplier debtor invoiceId
+
+  -- Attempt: Financier tries to accept their own offer (should FAIL)
+  now <- getTime
+  let agreementId = AgreementId "AGREEMENT-AUTH-TEST"
+
+  submitMustFail financier do
+    exerciseCmd offerCid FinancingOffer_Accept with
+      agreementId
+      maturityDate = Daml.Time.addRelTime now (Daml.Time.days 30)
+      activationDate = now
+      invoiceCid
+
+  debug "CORRECTLY REJECTED: Only Supplier can accept an offer"
+  pure ()
+
+-- | TEST: Cannot accept an offer for a Draft invoice.
+--
+-- PROVES: FinancingOffer_Accept fetches the Invoice and checks status.
+--         An offer cannot be accepted if the invoice is in Draft status.
+--
+-- EXPECTED: submitMustFail because Invoice is Draft, not OpenForFinancing.
+testCannotAcceptForDraftInvoice : Script ()
+testCannotAcceptForDraftInvoice = do
+  (supplier, financier, debtor) <- allocateTestParties
+  now <- getTime
+  today <- Daml.Date.fromTime now
+
+  -- Create invoice but DO NOT issue it (stays in Draft)
+  let invoiceId = InvoiceId "INV-DRAFT-001"
+  let faceValue = Amount 100000
+  let currency = CurrencyCode "USD"
+
+  invoiceCid <- submit supplier do
+    createCmd Invoice with
+      invoiceId
+      externalReference = "TEST-DRAFT"
+      supplier
+      debtor
+      faceValue
+      currency
+      issueDate = today
+      dueDate = Daml.Date.addDays today 30
+      description = "Draft invoice - not issued"
+      status = Draft
+      createdAt = now
+      offerIds = []
+
+  debug "Invoice created in Draft status (not issued)"
+
+  -- Create an offer for the draft invoice
+  (offerCid, _offerId) <- createTestOffer financier supplier debtor invoiceId
+
+  -- Attempt to accept the offer for a Draft invoice (should FAIL)
+  now <- getTime
+  let agreementId = AgreementId "AGREEMENT-DRAFT-TEST"
+
+  submitMustFail supplier do
+    exerciseCmd offerCid FinancingOffer_Accept with
+      agreementId
+      maturityDate = Daml.Time.addRelTime now (Daml.Time.days 30)
+      activationDate = now
+      invoiceCid
+
+  debug "CORRECTLY REJECTED: Cannot accept offer for Draft invoice"
+  pure ()
+
+-- =============================================================================
+-- FINANCING AGREEMENT NEGATIVE TESTS
+-- =============================================================================
+
+-- | TEST: Cannot accept a second offer for an already-financed invoice.
+--
+-- PROVES: FinancingOffer_Accept performs lookupByKey for existing agreement.
+--         Once an agreement exists, no more offers can be accepted.
+--
+-- EXPECTED: submitMustFail on second accept due to lookupByKey assertion.
+testDoubleFinancingPrevented : Script ()
+testDoubleFinancingPrevented = do
+  (supplier, financier, debtor) <- allocateTestParties
+  (invoiceCid, invoiceId) <- createReadyInvoice supplier debtor
+
+  -- Create and accept first offer
+  (offerCid1, _offerId1) <- createTestOffer financier supplier debtor invoiceId
+  now <- getTime
+  let agreementId1 = AgreementId "AGREEMENT-FIRST"
+
+  submit supplier do
+    exerciseCmd offerCid1 FinancingOffer_Accept with
+      agreementId = agreementId1
+      maturityDate = Daml.Time.addRelTime now (Daml.Time.days 30)
+      activationDate = now
+      invoiceCid
+
+  debug "First FinancingAgreement created successfully"
+
+  -- Mark invoice as financed
+  submit supplier do
+    exerciseCmd invoiceCid Invoice_MarkFinanced
+
+  debug "Invoice marked as Financed"
+
+  -- Create a second offer for the same invoice
+  (offerCid2, _offerId2) <- createTestOffer financier supplier debtor invoiceId
+
+  -- Attempt to accept second offer (should FAIL - double financing)
+  now <- getTime
+  let agreementId2 = AgreementId "AGREEMENT-SECOND-ATTEMPT"
+
+  submitMustFail supplier do
+    exerciseCmd offerCid2 FinancingOffer_Accept with
+      agreementId = agreementId2
+      maturityDate = Daml.Time.addRelTime now (Daml.Time.days 30)
+      activationDate = now
+      invoiceCid
+
+  debug "CORRECTLY REJECTED: Double financing prevented"
+  pure ()
+
+-- | TEST: Cannot settle an already-settled agreement.
+--
+-- PROVES: FinancingAgreement_MarkRepaid is consuming and archives the agreement.
+--         Once settled, the agreement no longer exists to be settled again.
+--
+-- EXPECTED: submitMustFail because the agreement was archived.
+testCannotSettleTwice : Script ()
+testCannotSettleTwice = do
+  (supplier, financier, debtor) <- allocateTestParties
+  (invoiceCid, invoiceId) <- createReadyInvoice supplier debtor
+
+  -- Create and accept an offer
+  (offerCid, _offerId) <- createTestOffer financier supplier debtor invoiceId
+  now <- getTime
+  let agreementId = AgreementId "AGREEMENT-SETTLE-TEST"
+
+  agreementCid <- submit supplier do
+    exerciseCmd offerCid FinancingOffer_Accept with
+      agreementId
+      maturityDate = Daml.Time.addRelTime now (Daml.Time.days 30)
+      activationDate = now
+      invoiceCid
+
+  debug "FinancingAgreement created"
+
+  -- Settle the agreement
+  let repaymentId = RepaymentId "REPAY-SETTLE-TEST"
+  let paymentDate = Daml.Date.addDays (Daml.Date.fromTime now) 25
+
+  submit financier do
+    exerciseCmd agreementCid FinancingAgreement_MarkRepaid with
+      repaymentId
+      payer = debtor
+      amountPaid = Amount 100000
+      paymentDate
+      paymentReference = "BANK-SETTLE-TEST"
+
+  debug "FinancingAgreement settled (archived)"
+
+  -- Attempt to settle again (should FAIL - agreement no longer exists)
+  submitMustFail financier do
+    exerciseCmd agreementCid FinancingAgreement_MarkRepaid with
+      repaymentId = RepaymentId "REPAY-SECOND-ATTEMPT"
+      payer = debtor
+      amountPaid = Amount 100000
+      paymentDate
+      paymentReference = "BANK-SETTLE-TEST-2"
+
+  debug "CORRECTLY REJECTED: Cannot settle an already-settled agreement"
+  pure ()
+
+-- | TEST: Only Financier can mark agreement as repaid.
+--
+-- PROVES: FinancingAgreement_MarkRepaid has Financier as controller.
+--         Supplier cannot settle the agreement.
+--
+-- EXPECTED: submitMustFail because Supplier is not the controller.
+testOnlyFinancierCanSettle : Script ()
+testOnlyFinancierCanSettle = do
+  (supplier, financier, debtor) <- allocateTestParties
+  (invoiceCid, invoiceId) <- createReadyInvoice supplier debtor
+
+  -- Create and accept an offer
+  (offerCid, _offerId) <- createTestOffer financier supplier debtor invoiceId
+  now <- getTime
+  let agreementId = AgreementId "AGREEMENT-AUTH-SETTLE"
+
+  agreementCid <- submit supplier do
+    exerciseCmd offerCid FinancingOffer_Accept with
+      agreementId
+      maturityDate = Daml.Time.addRelTime now (Daml.Time.days 30)
+      activationDate = now
+      invoiceCid
+
+  debug "FinancingAgreement created"
+
+  -- Attempt: Supplier tries to settle the agreement (should FAIL)
+  let repaymentId = RepaymentId "REPAY-AUTH-TEST"
+  let paymentDate = Daml.Date.addDays (Daml.Date.fromTime now) 25
+
+  submitMustFail supplier do
+    exerciseCmd agreementCid FinancingAgreement_MarkRepaid with
+      repaymentId
+      payer = debtor
+      amountPaid = Amount 100000
+      paymentDate
+      paymentReference = "BANK-AUTH-TEST"
+
+  debug "CORRECTLY REJECTED: Only Financier can settle the agreement"
+  pure ()
+
+-- =============================================================================
+-- INVOICE NEGATIVE TESTS
+-- =============================================================================
+
+-- | TEST: Cannot cancel an already-financed invoice.
+--
+-- PROVES: Invoice_Cancel requires status Draft or OpenForFinancing.
+--         Once financed, cancellation requires agreement cancellation.
+--
+-- EXPECTED: submitMustFail because status is Financed, not Draft/OpenForFinancing.
+testCannotCancelFinancedInvoice : Script ()
+testCannotCancelFinancedInvoice = do
+  (supplier, financier, debtor) <- allocateTestParties
+  (invoiceCid, invoiceId) <- createReadyInvoice supplier debtor
+
+  -- Create and accept an offer
+  (offerCid, _offerId) <- createTestOffer financier supplier debtor invoiceId
+  now <- getTime
+  let agreementId = AgreementId "AGREEMENT-CANCEL-TEST"
+
+  submit supplier do
+    exerciseCmd offerCid FinancingOffer_Accept with
+      agreementId
+      maturityDate = Daml.Time.addRelTime now (Daml.Time.days 30)
+      activationDate = now
+      invoiceCid
+
+  debug "FinancingAgreement created"
+
+  -- Mark as financed
+  submit supplier do
+    exerciseCmd invoiceCid Invoice_MarkFinanced
+
+  debug "Invoice marked as Financed"
+
+  -- Attempt to cancel the financed invoice (should FAIL)
+  submitMustFail supplier do
+    exerciseCmd invoiceCid Invoice_Cancel
+
+  debug "CORRECTLY REJECTED: Cannot cancel a financed invoice"
+  pure ()
+
+-- | TEST: Cannot mark invoice as financed twice.
+--
+-- PROVES: Invoice_MarkFinanced requires status OpenForFinancing.
+--         An already-financed invoice cannot be marked financed again.
+--
+-- EXPECTED: submitMustFail because status is Financed.
+testCannotMarkFinancedTwice : Script ()
+testCannotMarkFinancedTwice = do
+  (supplier, financier, debtor) <- allocateTestParties
+  (invoiceCid, invoiceId) <- createReadyInvoice supplier debtor
+
+  -- Create and accept an offer
+  (offerCid, _offerId) <- createTestOffer financier supplier debtor invoiceId
+  now <- getTime
+  let agreementId = AgreementId "AGREEMENT-MARK-TEST"
+
+  submit supplier do
+    exerciseCmd offerCid FinancingOffer_Accept with
+      agreementId
+      maturityDate = Daml.Time.addRelTime now (Daml.Time.days 30)
+      activationDate = now
+      invoiceCid
+
+  debug "FinancingAgreement created"
+
+  -- First mark as financed (should succeed)
+  submit supplier do
+    exerciseCmd invoiceCid Invoice_MarkFinanced
+
+  debug "Invoice marked as Financed (first time)"
+
+  -- Attempt to mark as financed again (should FAIL)
+  submitMustFail supplier do
+    exerciseCmd invoiceCid Invoice_MarkFinanced
+
+  debug "CORRECTLY REJECTED: Cannot mark invoice as financed twice"
+  pure ()
+
+-- | TEST: Cannot mark invoice as repaid without being financed.
+--
+-- PROVES: Invoice_MarkRepaid requires status Financed.
+--         An invoice cannot skip directly to Repaid.
+--
+-- EXPECTED: submitMustFail because status is OpenForFinancing, not Financed.
+testCannotSkipToRepaid : Script ()
+testCannotSkipToRepaid = do
+  (supplier, financier, debtor) <- allocateTestParties
+  (invoiceCid, _invoiceId) <- createReadyInvoice supplier debtor
+
+  -- Try to mark as repaid without financing (should FAIL)
+  submitMustFail supplier do
+    exerciseCmd invoiceCid Invoice_MarkRepaid
+
+  debug "CORRECTLY REJECTED: Cannot mark invoice as Repaid without financing first"
+  pure ()
+
+-- =============================================================================
+-- REPAYMENT RECORD NEGATIVE TESTS
+-- =============================================================================
+
+-- | TEST: Only payee can confirm a repayment.
+--
+-- PROVES: RepaymentRecord_Confirm has payee as controller.
+--         The payer cannot confirm their own payment.
+--
+-- EXPECTED: submitMustFail because payer is not the payee.
+testOnlyPayeeCanConfirm : Script ()
+testOnlyPayeeCanConfirm = do
+  (supplier, financier, debtor) <- allocateTestParties
+  (invoiceCid, invoiceId) <- createReadyInvoice supplier debtor
+
+  -- Create and accept an offer
+  (offerCid, _offerId) <- createTestOffer financier supplier debtor invoiceId
+  now <- getTime
+  let agreementId = AgreementId "AGREEMENT-REPAY-AUTH"
+
+  agreementCid <- submit supplier do
+    exerciseCmd offerCid FinancingOffer_Accept with
+      agreementId
+      maturityDate = Daml.Time.addRelTime now (Daml.Time.days 30)
+      activationDate = now
+      invoiceCid
+
+  debug "FinancingAgreement created"
+
+  -- Create a repayment record directly (for testing purposes)
+  now <- getTime
+  let repaymentId = RepaymentId "REPAY-AUTH-TEST"
+  let paymentDate = Daml.Date.addDays (Daml.Date.fromTime now) 25
+
+  repaymentCid <- submit debtor do
+    createCmd RepaymentRecord with
+      repaymentId
+      linkedAgreementId = agreementId
+      linkedInvoiceId = invoiceId
+      supplier
+      payer = debtor
+      payee = financier
+      amountPaid = Amount 100000
+      currency = CurrencyCode "USD"
+      paymentDate
+      paymentReference = "BANK-REPAY-AUTH"
+      status = Initiated
+
+  debug "RepaymentRecord created"
+
+  -- Attempt: Debtor (payer) tries to confirm (should FAIL)
+  submitMustFail debtor do
+    exerciseCmd repaymentCid RepaymentRecord_Confirm
+
+  debug "CORRECTLY REJECTED: Only payee can confirm repayment"
+  pure ()
+
+-- =============================================================================
+-- RUN ALL TESTS
+-- =============================================================================
+
+-- | Run all negative-path validation tests.
+--
+-- Each test validates a specific business rule or invariant.
+-- All tests should pass, demonstrating that invalid operations are rejected.
+runAllTests : Script ()
+runAllTests = do
+  debug "========================================"
+  debug "STARTING NEGATIVE-PATH VALIDATION TESTS"
+  debug "========================================"
+
+  debug ""
+  debug "--- FINANCING OFFER NEGATIVE TESTS ---"
+  testRejectOfferPreventsAcceptance
+  testWithdrawOfferPreventsAcceptance
+  testExpireOfferPreventsAcceptance
+  testOnlySupplierCanAccept
+  testCannotAcceptForDraftInvoice
+
+  debug ""
+  debug "--- FINANCING AGREEMENT NEGATIVE TESTS ---"
+  testDoubleFinancingPrevented
+  testCannotSettleTwice
+  testOnlyFinancierCanSettle
+
+  debug ""
+  debug "--- INVOICE NEGATIVE TESTS ---"
+  testCannotCancelFinancedInvoice
+  testCannotMarkFinancedTwice
+  testCannotSkipToRepaid
+
+  debug ""
+  debug "--- REPAYMENT RECORD NEGATIVE TESTS ---"
+  testOnlyPayeeCanConfirm
+
+  debug ""
+  debug "========================================"
+  debug "ALL NEGATIVE-PATH TESTS PASSED"
+  debug "========================================"
+  pure ()

@@ -1,0 +1,187 @@
+-- | Financing offer domain model
+-- Represents a Financier's proposal to finance an invoice before its due date.
+module Model.FinancingOffer where
+
+import Daml qualified
+import Model.Types
+import Model.FinancingAgreement
+
+-- | A FinancingOffer is made by a Financier to a Supplier for a specific invoice.
+--
+-- BUSINESS MEANING:
+--   The Financier offers to pay the Supplier a certain amount NOW (advanceAmount)
+--   in exchange for the Supplier repaying a larger amount LATER (repaymentAmount).
+--   The difference is the financing fee charged by the Financier.
+--
+--   The Supplier can accept ONE offer, creating a FinancingAgreement.
+--   Only Pending offers can be accepted; Rejected/Withdrawn/Expired are terminal.
+--
+-- LIFECYCLE:
+--   An offer starts as Pending. The Supplier can:
+--     - Accept it (consumes the offer, creates FinancingAgreement)
+--     - Reject it (consumes the offer)
+--     - Let it expire (offer validity period passes)
+--   The Financier can:
+--     - Withdraw it before acceptance (consumes the offer)
+--
+-- PARTY MODEL:
+--   - SIGNATORY: Financier (makes the offer and is bound by its terms)
+--   - OBSERVERS: Supplier (must see the offer to consider it)
+--                Debtor (may observe to be aware of financing)
+--
+-- =================================================================
+-- DOUBLE-FINANCING PREVENTION
+-- =================================================================
+-- This template participates in double-financing prevention through:
+--
+--   1. CONSUMING ACCEPT CHOICE: When Supplier accepts, this contract is
+--      archived. The same offer cannot be accepted twice.
+--
+--   2. LEDGER-LEVEL KEY UNIQUENESS: The FinancingAgreement created upon
+--      acceptance has key (linkedInvoiceId, supplier). The Daml ledger
+--      rejects any attempt to create a second active FinancingAgreement
+--      with the same key.
+--
+--   3. EXPLICIT PRE-CHECK: The FinancingOffer_Accept choice explicitly
+--      verifies no active FinancingAgreement exists before creating one.
+--      This provides a clear error rather than relying solely on the
+--      ledger to reject the duplicate.
+--
+template FinancingOffer
+  with
+    -- | Unique identifier for this offer.
+    offerId : OfferId
+
+    -- | Reference to the invoice this offer is for.
+    linkedInvoiceId : InvoiceId
+
+    -- | The Financier making this offer.
+    financier : Party
+
+    -- | The Supplier who will receive the advance and repay later.
+    supplier : Party
+
+    -- | The Debtor who owes the original invoice.
+    debtor : Party
+
+    -- | Amount the Financier pays to the Supplier NOW (pre-funding).
+    advanceAmount : Amount
+
+    -- | Amount the Supplier repays to the Financier at maturity.
+    repaymentAmount : Amount
+
+    -- | The financing fee charged by the Financier.
+    feeAmount : Amount
+
+    -- | Annual interest rate in basis points.
+    interestRate : Bps
+
+    -- | Currency for all monetary amounts in this offer.
+    currency : CurrencyCode
+
+    -- | The date when this offer was made.
+    offeredOn : Daml.Date
+
+    -- | The deadline for the Supplier to accept this offer.
+    expiresOn : Daml.Time
+
+    -- | Current status of this offer.
+    status : OfferStatus
+
+  where
+    -- Financier is signatory: they are proposing the offer and are bound by its terms.
+    signatory financier
+
+    -- Supplier and Debtor observe: both need to see the offer.
+    observer supplier, debtor
+
+    -- | CONTRACT KEY for querying offers by invoice.
+    -- Key = (linkedInvoiceId, supplier)
+    key (linkedInvoiceId, supplier) : (InvoiceId, Party)
+    maintainer key._2
+
+    -- | Accept this financing offer, creating a FinancingAgreement.
+    --
+    -- EFFECT: Consumes this FinancingOffer contract and creates a FinancingAgreement.
+    --
+    -- PRECONDITIONS:
+    --   1. status == Pending
+    --   2. Invoice is in OpenForFinancing status (checked by fetching Invoice)
+    --
+    -- POSTCONDITION: FinancingAgreement is created and this offer is archived.
+    --
+    -- BUSINESS RULE: Only the Supplier (the addressee of the offer) can accept.
+    --
+    -- DOUBLE-FINANCING PREVENTION (multiple layers):
+    --   1. CONSUMING CHOICE: This offer is archived upon acceptance.
+    --   2. INVOICE STATUS CHECK: Fetch Invoice and verify status is OpenForFinancing.
+    --      This prevents accepting offers after invoice is Repaid or Cancelled.
+    --   3. EXPLICIT LOOKUP: Verify no active FinancingAgreement exists.
+    --   4. CONTRACT KEY: FinancingAgreement key (linkedInvoiceId, supplier)
+    --      provides ledger-level uniqueness enforcement.
+    consuming choice FinancingOffer_Accept : ContractId FinancingAgreement
+      with
+        agreementId : AgreementId
+        maturityDate : Daml.Time
+        activationDate : Daml.Time
+        invoiceCid : ContractId Invoice  -- Must provide Invoice contract ID to fetch its status
+      controller supplier
+      do
+        assertMsg "Can only accept a Pending offer" (status == Pending)
+
+        -- LAYER 1: Verify Invoice is in correct state
+        -- This prevents accepting offers for already-repaid or cancelled invoices.
+        invoice <- fetch invoiceCid
+        assertMsg "Invoice must be OpenForFinancing to accept an offer"
+          (invoice.status == OpenForFinancing)
+
+        -- LAYER 2: Explicit double-financing check
+        -- Verify no active FinancingAgreement exists for this invoice.
+        existingAgreement <- lookupByKey @FinancingAgreement (linkedInvoiceId, supplier)
+        assertMsg "A FinancingAgreement already exists for this invoice. Double financing is not allowed."
+          (None == existingAgreement)
+
+        -- Create the FinancingAgreement linking invoice to financing terms.
+        -- The FinancingAgreement contract key (linkedInvoiceId, supplier) ensures
+        -- that only ONE active agreement can exist per invoice at the ledger level.
+        create FinancingAgreement with
+          agreementId
+          offerId
+          linkedInvoiceId
+          supplier
+          financier
+          debtor
+          financedAmount = advanceAmount
+          feeAmount
+          expectedRepaymentAmount = repaymentAmount
+          currency
+          dueDate = maturityDate
+          activationDate
+          status = Active
+
+    -- | Supplier explicitly rejects this offer.
+    --
+    -- EFFECT: Consumes this FinancingOffer contract.
+    consuming choice FinancingOffer_Reject : ()
+      controller supplier
+      do
+        assertMsg "Can only reject a Pending offer" (status == Pending)
+        pure ()
+
+    -- | Financier withdraws this offer before acceptance.
+    --
+    -- EFFECT: Consumes this FinancingOffer contract.
+    consuming choice FinancingOffer_Withdraw : ()
+      controller financier
+      do
+        assertMsg "Can only withdraw a Pending offer" (status == Pending)
+        pure ()
+
+    -- | Mark this offer as expired (after expiresOn has passed).
+    --
+    -- EFFECT: Consumes this FinancingOffer contract.
+    consuming choice FinancingOffer_Expire : ()
+      controller financier
+      do
+        assertMsg "Can only expire a Pending offer" (status == Pending)
+        pure ()

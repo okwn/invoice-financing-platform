@@ -1,0 +1,115 @@
+-- | Domain types for invoice financing workflow
+-- Centralizes all shared types to ensure consistency across modules.
+module Model.Types where
+
+import Daml qualified
+
+-- ============================================================
+-- IDENTIFIERS
+-- ============================================================
+
+-- | Unique identifier for an invoice.
+newtype InvoiceId = InvoiceId with
+  value : Text
+  deriving (Eq, Show, Ord)
+
+-- | Unique identifier for a financing offer.
+newtype OfferId = OfferId with
+  value : Text
+  deriving (Eq, Show, Ord)
+
+-- | Unique identifier for a financing agreement.
+newtype AgreementId = AgreementId with
+  value : Text
+  deriving (Eq, Show, Ord)
+
+-- | Unique identifier for a repayment record.
+newtype RepaymentId = RepaymentId with
+  value : Text
+  deriving (Eq, Show, Ord)
+
+-- ============================================================
+-- MONETARY TYPES
+-- ============================================================
+
+-- | Monetary amount stored as integer in smallest currency unit (e.g., cents).
+-- INVARIANT: Must be non-negative. Guard at application layer.
+newtype Amount = Amount with
+  unAmount : Int
+  deriving (Eq, Show, Ord)
+
+-- | ISO 4217 currency code (e.g., "USD", "EUR").
+newtype CurrencyCode = CurrencyCode with
+  code : Text
+  deriving (Eq, Show, Eq)
+
+-- | Interest rate in basis points. 500 bps = 5%.
+-- INVARIANT: Must be non-negative.
+newtype Bps = Bps with
+  unBps : Int
+  deriving (Eq, Show, Ord)
+
+-- ============================================================
+-- STATUS TYPES
+-- ============================================================
+
+-- | Invoice status. The authoritative state is on the Invoice contract.
+--
+-- TRANSITION RULES:
+--   Draft -> OpenForFinancing  ( Invoice_Issue )
+--   Draft/OpenForFinancing -> Cancelled ( Invoice_Cancel )
+--   OpenForFinancing -> Financed ( Invoice_MarkFinanced, after agreement )
+--   Financed -> Repaid ( Invoice_MarkRepaid, after settlement )
+data InvoiceStatus
+  = Draft               -- Created but not yet issued
+  | OpenForFinancing   -- Issued, available for financing
+  | Financed           -- Active FinancingAgreement exists
+  | Repaid             -- Fully repaid
+  | Cancelled          -- Cancelled before financing
+  deriving (Eq, Show)
+
+-- | Financing offer status.
+--
+-- TRANSITION RULES:
+--   Pending -> Accepted   ( FinancingOffer_Accept )
+--   Pending -> Rejected  ( FinancingOffer_Reject )
+--   Pending -> Withdrawn ( FinancingOffer_Withdraw )
+--   Pending -> Expired   ( FinancingOffer_Expire )
+data OfferStatus
+  = Pending   -- Awaiting Supplier decision
+  | Accepted  -- Supplier accepted; agreement created
+  | Rejected  -- Supplier rejected
+  | Withdrawn -- Financier withdrew
+  | Expired   -- Past validity period
+  deriving (Eq, Show)
+
+-- | Financing agreement status.
+--
+-- TRANSITION RULES:
+--   Active -> Repaid     ( FinancingAgreement_MarkRepaid )
+--   Active -> Defaulted ( FinancingAgreement_MarkDefaulted )
+--   Active -> Cancelled  ( FinancingAgreement_Cancel )
+data AgreementStatus
+  = Active     -- Financing active
+  | Repaid     -- Fully repaid; lifecycle complete
+  | Defaulted  -- Supplier failed to repay
+  | Cancelled  -- Cancelled before maturity
+  deriving (Eq, Show)
+
+-- | Repayment record status.
+--
+-- TRANSITION RULES:
+--   Initiated -> Completed ( RepaymentRecord_Confirm )
+--   Initiated -> Partial   ( RepaymentRecord_Partial )
+data RepaymentStatus
+  = Initiated  -- Payment initiated
+  | Completed  -- Payment confirmed
+  | Partial    -- Partial payment received
+  deriving (Eq, Show)
+
+-- ============================================================
+-- TEMPORAL TYPES
+-- ============================================================
+
+type DueDate = Daml.Time
+type EventTime = Daml.Time

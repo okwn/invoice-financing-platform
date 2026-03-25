@@ -1,0 +1,108 @@
+-- | Repayment record domain model
+-- Tracks the repayment event that closes the invoice financing lifecycle.
+module Model.RepaymentRecord where
+
+import Daml qualified
+import Model.Types
+
+-- | RepaymentRecord documents a payment that settles an invoice.
+--
+-- BUSINESS MEANING:
+--   When the Debtor pays the invoice (either to the Supplier or directly to
+--   the Financier depending on the arrangement), this record serves as
+--   evidence of that payment. The Financier then uses this record to
+--   confirm receipt and close the FinancingAgreement.
+--
+-- LIFECYCLE:
+--   1. RepaymentRecord is created with status = Initiated (payment made)
+--   2. Financier confirms receipt via FinancingAgreement_Settle
+--   3. FinancingAgreement is archived (terminal state)
+--
+-- PAYMENT FLOWS (two variants):
+--   Flow A (indirect): Debtor -> Supplier -> Financier
+--     - Debtor pays Supplier (creates RepaymentRecord)
+--     - Supplier repays Financier (Financier settles)
+--   
+--   Flow B (direct): Debtor -> Financier
+--     - Debtor pays Financier directly (creates RepaymentRecord)
+--     - Financier settles immediately
+--
+-- PARTY MODEL:
+--   - SIGNATORY: Debtor (makes the payment)
+--   - OBSERVERS: Supplier, Financier (both have stake in payment)
+--
+-- DUPLICATE PREVENTION:
+--   Only ONE RepaymentRecord should exist per FinancingAgreement.
+--   The application layer should verify this before creation.
+--
+template RepaymentRecord
+  with
+    -- | Unique identifier for this repayment record.
+    repaymentId : RepaymentId
+
+    -- | Reference to the FinancingAgreement being settled.
+    linkedAgreementId : AgreementId
+
+    -- | Reference to the Invoice being paid.
+    linkedInvoiceId : InvoiceId
+
+    -- | The Supplier party (original invoice issuer, used for observer tracking).
+    supplier : Party
+
+    -- | The party making the payment (usually the Debtor).
+    payer : Party
+
+    -- | The party receiving the payment (Supplier or Financier).
+    payee : Party
+
+    -- | The amount actually paid.
+    amountPaid : Amount
+
+    -- | Currency of the payment.
+    currency : CurrencyCode
+
+    -- | When the payment was made.
+    paymentDate : Daml.Date
+
+    -- | External payment reference (e.g., bank transfer ID, check number).
+    paymentReference : Text
+
+    -- | Current status of this repayment record.
+    status : RepaymentStatus
+
+  where
+    -- Payer (Debtor) signs: they are obligated to pay and are confirming payment.
+    signatory payer
+
+    -- Supplier and Financier observe: both have stake in the payment.
+    observer supplier, payee
+
+    -- | Confirm the repayment is complete (payment received and verified).
+    --
+    -- EFFECT: Consuming; this record is archived after confirmation.
+    --
+    -- PRE: status == Initiated
+    -- POST: Contract archived (terminal state)
+    --
+    -- BUSINESS RULE: The payee (Financier or Supplier depending on flow)
+    -- confirms receipt. In our MVP, the Financier confirms since they
+    -- are the final recipient in the financing chain.
+    consuming choice RepaymentRecord_Confirm : ()
+      controller payee
+      do
+        assertMsg "Can only confirm an Initiated repayment" (status == Initiated)
+        pure ()
+
+    -- | Mark repayment as failed or rejected.
+    --
+    -- EFFECT: Consuming; this record is archived.
+    --
+    -- PRE: status == Initiated
+    -- POST: Contract archived (terminal failure state)
+    consuming choice RepaymentRecord_Reject : Text
+      with
+        rejectionReason : Text
+      controller payee
+      do
+        assertMsg "Can only reject an Initiated repayment" (status == Initiated)
+        pure rejectionReason

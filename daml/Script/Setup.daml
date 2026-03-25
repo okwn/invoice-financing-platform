@@ -1,0 +1,77 @@
+-- | Setup script for initializing the Daml ledger with test parties.
+-- 
+-- This module provides basic party allocation for development and testing.
+-- In a production environment, parties would be provisioned through
+-- a proper identity management system.
+module Script.Setup where
+
+import Daml.Script
+import Main
+
+-- | Allocate all three business parties for the invoice financing workflow.
+--
+-- BUSINESS ROLES:
+--   Supplier  - Creates invoices, seeks financing, receives early payment
+--   Financier - Provides financing by paying invoices early
+--   Debtor    - Pays the invoice amount to settle the obligation
+setupParties : Script (Party, Party, Party)
+setupParties = do
+  supplier <- allocateParty "Supplier"
+  financier <- allocateParty "Financier"
+  debtor <- allocateParty "Debtor"
+  pure (supplier, financier, debtor)
+
+-- | Initialize the ledger with parties and log the result.
+--
+-- Use this for quick testing or as a starting point for scripts.
+runSetup : Script ()
+runSetup = do
+  (supplier, financier, debtor) <- setupParties
+  debug ("Setup complete: "
+    <> "Supplier=" <> show supplier <> ", "
+    <> "Financier=" <> show financier <> ", "
+    <> "Debtor=" <> show debtor)
+  pure ()
+
+-- | Initialize parties and create a sample invoice ready for financing.
+--
+-- This is a convenience function that sets up the initial state:
+--   1. Allocates parties
+--   2. Creates an invoice in OpenForFinancing status
+--   3. Returns all parties and the invoice contract ID
+--
+-- This represents the typical starting point for a financing workflow.
+setupWithInvoice : Script (Party, Party, Party, ContractId Invoice)
+setupWithInvoice = do
+  (supplier, financier, debtor) <- setupParties
+
+  now <- getTime
+  today <- Daml.Date.fromTime now
+
+  let invoiceId = InvoiceId "INV-DEMO-001"
+  let externalRef = "DEMO-INV-001"
+  let faceValue = Amount 100000  -- $1,000.00 in cents
+  let currency = CurrencyCode "USD"
+  let issueDate = today
+  let dueDate = Daml.Date.addDays today 30
+
+  invoiceCid <- submit supplier do
+    createCmd Invoice with
+      invoiceId
+      externalReference = externalRef
+      supplier
+      debtor
+      faceValue
+      currency
+      issueDate
+      dueDate
+      description = "Demo invoice for financing"
+      status = Draft
+      createdAt = now
+      offerIds = []
+
+  -- Issue the invoice to make it available for financing
+  invoiceCid <- submit supplier do
+    exerciseCmd invoiceCid Invoice_Issue
+
+  pure (supplier, financier, debtor, invoiceCid)
